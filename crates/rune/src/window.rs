@@ -55,6 +55,7 @@ pub(crate) use event_loop::{ExitAction, exit_action};
 #[cfg(not(target_arch = "wasm32"))]
 mod file_drop;
 pub(crate) mod geometry;
+mod gpu_hold;
 mod handle;
 #[cfg(not(target_arch = "wasm32"))]
 mod host;
@@ -90,6 +91,8 @@ pub(crate) use color_scheme::{ThemePlatform, app_color_scheme, set_app_color_sch
 pub use cpu_first::CpuFirst;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
 pub(crate) use cpu_first::WebStart;
+pub use gpu_hold::GpuHold;
+pub use gpu_hold::hold_gpu;
 pub use handle::WindowHandle;
 pub use keyboard_dispatch::KeyboardDispatch;
 #[cfg(target_os = "macos")]

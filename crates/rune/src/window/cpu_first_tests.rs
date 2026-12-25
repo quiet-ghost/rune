@@ -122,8 +122,8 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
         }
     }
 
-    // Degraded CPU paint on Linux applies only after the GPU job has permanently failed, and only
-    // for degradable NeedsGpu reasons.
+    // Degraded CPU paint on Linux applies only after the GPU job has permanently failed or a hold
+    // was taken, and only for degradable NeedsGpu reasons.
     for reason in [
         NeedsGpu::LayerBlur,
         NeedsGpu::TurnedLayer,
@@ -132,12 +132,14 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
         NeedsGpu::NativeSurface,
         NeedsGpu::LinearBlend,
     ] {
-        assert!(CpuFirst::linux_degraded_when_gpu_failed(true, reason));
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(false, reason));
+        assert!(CpuFirst::linux_degraded_without_gpu(true, false, reason));
+        assert!(CpuFirst::linux_degraded_without_gpu(false, true, reason));
+        assert!(!CpuFirst::linux_degraded_without_gpu(false, false, reason));
     }
     for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(true, reason));
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(false, reason));
+        assert!(!CpuFirst::linux_degraded_without_gpu(true, false, reason));
+        assert!(!CpuFirst::linux_degraded_without_gpu(false, true, reason));
+        assert!(!CpuFirst::linux_degraded_without_gpu(false, false, reason));
     }
 }
 

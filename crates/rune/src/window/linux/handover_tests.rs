@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use super::{GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode, defers_software, step_pick};
+use super::{GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode, defers_software, starts_waiting, step_pick};
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
 use crate::platform::cpu_frames::Put;
@@ -82,7 +82,7 @@ fn the_cpu_draws_every_event_until_the_switch_and_none_after_it() {
 
 #[test]
 fn a_window_switches_once_and_only_while_its_gpu_is_being_made() {
-    for job in [GpuJob::Waiting { tries: 0, retry_at: None }, GpuJob::SoftwareDeferred, GpuJob::Failed] {
+    for job in [GpuJob::Waiting { tries: 0, retry_at: None, needed: false }, GpuJob::SoftwareDeferred, GpuJob::Failed] {
         let (cpu, sent) = Cpu::fake(false);
         let mut mode = SurfaceMode::Cpu { cpu, job };
         assert_eq!(mode.switch(), None);
@@ -100,7 +100,7 @@ fn a_failed_surface_gives_the_window_back_to_the_cpu_where_no_explicit_sync_is()
     let (mut mode, sent) = building(false);
     assert!(cpu_frame(&mut mode, Event::Redraw));
     mode.switch();
-    assert!(mode.switch_back(GpuJob::Waiting { tries: 1, retry_at: None }));
+    assert!(mode.switch_back(GpuJob::Waiting { tries: 1, retry_at: None, needed: false }));
     assert!(mode.cpu_draws());
     // What the buffers hold counts as no frame's: the next one is painted whole.
     assert!(!mode.cpu().unwrap().frames.begin((160, 100)).unwrap().kept);
@@ -114,7 +114,7 @@ fn a_failed_surface_leaves_the_window_with_the_gpu_under_explicit_sync() {
         let (mut mode, sent) = building(true);
         assert!(cpu_frame(&mut mode, Event::Redraw));
         mode.switch();
-        assert!(!mode.switch_back(GpuJob::Waiting { tries: 1, retry_at: None }));
+        assert!(!mode.switch_back(GpuJob::Waiting { tries: 1, retry_at: None, needed: false }));
         assert!(matches!(mode, SurfaceMode::Handing { tries: 1, .. }));
         for &event in &order { assert!(!cpu_frame(&mut mode, event)); }
         // A second failed try changes nothing.
@@ -138,6 +138,42 @@ fn only_an_automatic_auto_hand_over_leaves_a_software_gpu_alone() {
     assert!(!defers_software(CpuFirst::Auto, Policy::Pinned));
     assert!(!defers_software(CpuFirst::Only, Policy::Automatic));
     assert!(!defers_software(CpuFirst::Off, Policy::Automatic));
+}
+
+#[test]
+fn a_waiting_gpu_starts_only_once_no_hold_is_alive() {
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for needed in [false, true] {
+            assert!(!starts_waiting(mode, true, needed, true), "{mode:?} held, needed: {needed}");
+            assert!(!starts_waiting(mode, false, needed, false), "{mode:?} not due, needed: {needed}");
+        }
+        // A frame that needed the GPU under the hold gets it after, under `Only` too.
+        assert!(starts_waiting(mode, false, true, true), "{mode:?}");
+    }
+    assert!(starts_waiting(CpuFirst::Auto, false, false, true));
+    assert!(!starts_waiting(CpuFirst::Only, false, false, true));
+}
+
+#[test]
+fn a_gpu_that_reports_under_a_hold_leaves_the_window_on_the_cpu() {
+    let (mut mode, sent) = building(false);
+    assert!(!mode.wait_out_hold(false));
+    assert!(mode.wait_out_hold(true));
+    assert!(matches!(mode, SurfaceMode::Cpu { job: GpuJob::Waiting { tries: 0, retry_at: None, needed: true }, .. }));
+    assert_eq!(mode.switch(), None);
+    assert!(cpu_frame(&mut mode, Event::Redraw));
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+    assert!(!SurfaceMode::Gpu.wait_out_hold(true));
+}
+
+#[test]
+fn a_held_back_try_keeps_whether_a_frame_needed_the_gpu() {
+    let pick = Pick::new(true);
+    assert!(!pick.needs_software());
+    for _ in pick.step(PickEvent::AdapterFound { software: true }) {}
+    assert!(!pick.needs_software());
+    for _ in pick.step(PickEvent::NeedsGpu) {}
+    assert!(pick.needs_software());
 }
 
 #[test]

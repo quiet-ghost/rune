@@ -16,6 +16,9 @@
 //! put a CPU frame beside the driver's swap chain. On a Wayland compositor with explicit
 //! synchronization that would be a protocol error, which ends the app (`platform::cpu_frames`).
 //!
+//! While the app holds the GPU ([`crate::hold_gpu`]) no thread is started and the window doesn't
+//! switch: a GPU that reports meanwhile is asked for again once the last hold is dropped.
+//!
 //! A GPU that gives no device leaves the window on the CPU, fully live, its surface untouched.
 //! So does a software one (lavapipe, llvmpipe: `wgpu::DeviceType::Cpu`) under `CpuFirst::Auto`
 //! with no adapter named (`WGPU_ADAPTER_NAME`): `CpuPainter` draws the same frames for a fraction
@@ -36,6 +39,7 @@ use crate::render::{Gpu, Instance, Renderer};
 use crate::time::Instant;
 use crate::window::CpuFirst;
 use crate::window::WakeEvent;
+use crate::window::gpu_hold;
 use crate::window::host::Host;
 use crate::window::surface::Win;
 use crate::window::warm_frame::{warm_frame, warm_instances};
@@ -60,9 +64,10 @@ pub(in crate::window) enum SurfaceMode {
 /// (`gpu.window.handed`), or failed with a reason (`gpu.window.failed`, note `gpu.window.why`)
 /// and tried again after `RETRY_AFTER`, `TRIES` times in all, then the CPU for good.
 pub(in crate::window) enum GpuJob {
-    /// Not started: the first frame isn't out yet, or a failed try (`tries` so far) waits for
-    /// `retry_at`.
-    Waiting { tries: u8, retry_at: Option<Instant> },
+    /// Not started: the first frame isn't out yet, a hold is alive, or a failed try (`tries` so
+    /// far) waits for `retry_at`. `needed`: a frame needs the GPU, so the start takes even a
+    /// software one.
+    Waiting { tries: u8, retry_at: Option<Instant>, needed: bool },
     /// Being made on a thread, which wakes the loop when it's done (`WakeEvent::GpuReady`).
     /// `latest`: what the window draws now, for the frame that thread draws once before it
     /// reports (`warm_frame`); each CPU frame leaves its own here. `pick`: what the thread found
@@ -184,6 +189,12 @@ impl Pick {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         step_pick(&mut state, event)
     }
+
+    /// Whether another try in place of this one must take a software GPU too.
+    pub(super) fn needs_software(&self) -> bool {
+        let state = *self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(state, PickState::Pending { defer_software: true } | PickState::Deferred { needs_gpu_arrived: false })
+    }
 }
 
 /// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) alone: under
@@ -191,6 +202,12 @@ impl Pick {
 /// what was asked for, and `Only` starts no idle hand-over at all.
 pub(super) fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
     mode == CpuFirst::Auto && policy == Policy::Automatic
+}
+
+/// Whether a waiting job starts at the loop's idle turn, `due` meaning the first frame is out and
+/// no retry waits: never while held; one a frame needs, even under `CpuFirst::Only`.
+pub(super) fn starts_waiting(mode: CpuFirst, held: bool, needed: bool, due: bool) -> bool {
+    !held && (mode.gpu_owed(due) || needed && due)
 }
 
 /// A failed try is made again after this long.
@@ -225,6 +242,16 @@ impl SurfaceMode {
             SurfaceMode::Cpu { cpu, .. } => Some(cpu),
             SurfaceMode::Gpu | SurfaceMode::Handing { .. } => None,
         }
+    }
+
+    /// A GPU reported while a hold is alive: the window may not switch, so its job waits again,
+    /// without this try counted. The next one takes the device this one left, if it still waits.
+    pub(super) fn wait_out_hold(&mut self, held: bool) -> bool {
+        let SurfaceMode::Cpu { job, .. } = self else { return false };
+        let GpuJob::Building { tries, pick, .. } = job else { return false };
+        if !held { return false; }
+        *job = GpuJob::Waiting { tries: tries.saturating_sub(1), retry_at: None, needed: pick.needs_software() };
+        true
     }
 
     /// The one point where a window goes from the CPU to the GPU: its CPU frames are retired, and
@@ -282,8 +309,10 @@ impl Host {
                 for _ in pick.step(PickEvent::NeedsGpu) {}
                 return;
             }
-            GpuJob::SoftwareDeferred => *job = GpuJob::Waiting { tries: 0, retry_at: None },
-            GpuJob::Waiting { .. } | GpuJob::Failed => {}
+            GpuJob::SoftwareDeferred => *job = GpuJob::Waiting { tries: 0, retry_at: None, needed: true },
+            // Kept on the job: under a hold the start comes later.
+            GpuJob::Waiting { needed, .. } => *needed = true,
+            GpuJob::Failed => {}
         }
         self.start_gpu(false);
     }
@@ -291,18 +320,19 @@ impl Host {
     /// Whether the GPU is due to start now (`cpu_idle`).
     pub(in crate::window) fn gpu_owed(&self) -> bool {
         let Some(w) = self.win.as_ref() else { return false };
-        let SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at, .. }, .. } = &w.native.mode else { return false };
+        let SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at, needed, .. }, .. } = &w.native.mode else { return false };
         let due = w.first_frame.ready() && retry_at.is_none_or(|at| at <= crate::time::now());
-        self.effective_cpu_first().gpu_owed(due)
+        starts_waiting(self.effective_cpu_first(), gpu_hold::held(), *needed, due)
     }
 
     /// Starts making the GPU for this window on a thread. `defer`: a software GPU leaves the
-    /// window on the CPU (`defers_software`).
+    /// window on the CPU (`defers_software`), unless a frame needs the GPU. Nothing starts while a
+    /// hold is alive.
     pub(super) fn start_gpu(&mut self, defer: bool) {
-        if self.poll_gpu_loss() { return; }
+        if self.poll_gpu_loss() || gpu_hold::held() { return; }
         let Some(w) = self.win.as_ref() else { return };
-        let SurfaceMode::Cpu { job: GpuJob::Waiting { tries, retry_at }, .. } = &w.native.mode else { return };
-        let (tries, retried) = (*tries, retry_at.is_some());
+        let SurfaceMode::Cpu { job: GpuJob::Waiting { tries, retry_at, needed }, .. } = &w.native.mode else { return };
+        let (tries, retried, defer) = (*tries, retry_at.is_some(), defer && !needed);
         if retried { crate::marks::mark("gpu.window.retry"); }
         let handle = self.native_handle.clone();
         // The frame the GPU thread draws once, offscreen, before it reports: what the window
@@ -348,6 +378,8 @@ impl Host {
     pub(in crate::window) fn gpu_ready(&mut self) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
+        // Before anything here reaches the driver.
+        if w.native.mode.wait_out_hold(gpu_hold::held()) { return; }
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
         let GpuJob::Building { tries, pick, .. } = job else { return };
         let (tries, pick) = (*tries, pick.clone());
@@ -372,7 +404,7 @@ impl Host {
                     // ran: restart with software allowed so warm_frame compiles layer/effect
                     // shaders off-thread (reusing the warmed device) before switching.
                     if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
-                        *job = GpuJob::Waiting { tries: 0, retry_at: None };
+                        *job = GpuJob::Waiting { tries: 0, retry_at: None, needed: true };
                     }
                     self.start_gpu(false);
                     return;
@@ -410,7 +442,7 @@ impl Host {
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
-        if w.native.mode.switch_back(GpuJob::Waiting { tries, retry_at: None }) { return self.fail_gpu(why, tries); }
+        if w.native.mode.switch_back(GpuJob::Waiting { tries, retry_at: None, needed: false }) { return self.fail_gpu(why, tries); }
         eprintln!("rune: the window's GPU surface couldn't be made; it is tried again (the compositor takes no CPU frame once a GPU surface was tried): {why}");
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
@@ -437,7 +469,7 @@ impl Host {
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
-            *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+            *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER), needed: false } } else { GpuJob::Failed };
         }
         // A window whose frames only the GPU draws never showed one, and now never will: it's
         // given up, as one whose surface can't be made is.

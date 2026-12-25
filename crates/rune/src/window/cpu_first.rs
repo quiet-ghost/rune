@@ -174,14 +174,16 @@ impl CpuFirst {
         )
     }
 
-    /// Whether a Linux CPU window whose GPU job permanently failed (`GpuJob::Failed`) should paint
-    /// a degradable `NeedsGpu` frame without its GPU-only modifier instead of aborting forever.
+    /// Whether a Linux CPU window should paint a degradable `NeedsGpu` frame without its GPU-only
+    /// modifier rather than keep its last frame: its GPU job permanently failed
+    /// (`GpuJob::Failed`), or the app has taken a [`crate::GpuHold`], which may never end.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-    pub(crate) const fn linux_degraded_when_gpu_failed(
+    pub(crate) const fn linux_degraded_without_gpu(
         gpu_failed: bool,
+        ever_held: bool,
         reason: crate::render::cpu_boot::NeedsGpu,
     ) -> bool {
-        gpu_failed && reason.is_degradable()
+        (gpu_failed || ever_held) && reason.is_degradable()
     }
 
     /// Resolves how a web page's frames start from this effective mode and page layout flags.

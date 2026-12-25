@@ -513,6 +513,7 @@ pub use web_image::WebImageClip;
 pub use web_image::WebImageDraw;
 pub use window::ColorScheme;
 pub use window::CpuFirst;
+pub use window::GpuHold;
 pub use window::KeyboardDispatch;
 pub use window::ResizeSync;
 pub use window::WindowBackdrop;
@@ -523,6 +524,7 @@ pub use window::displays::DisplayEvent;
 pub use window::displays::displays;
 pub use window::displays::primary_display_scale;
 pub use window::geometry::WindowGeometry;
+pub use window::hold_gpu;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use window::heap_trim_test as __heap_trim;

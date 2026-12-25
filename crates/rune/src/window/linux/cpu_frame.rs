@@ -20,6 +20,7 @@ use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepIn
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
 use crate::window::CpuFirst;
+use crate::window::gpu_hold;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::{sync_chrome_core, sync_platform_core};
@@ -145,7 +146,7 @@ impl Host {
     /// frame (it has no buffer, and so isn't shown, before). `Err` gives the window back when the
     /// display takes no CPU frames, for `try_create` to open it on the GPU.
     pub(in crate::window) fn open_on_cpu(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Waiting { tries: 0, retry_at: None })
+        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Waiting { tries: 0, retry_at: None, needed: false })
     }
 
     /// Fallback for a transparent window whose pre-swapchain GPU startup failed: opens on the CPU
@@ -396,14 +397,20 @@ impl FrameHost for CpuWindowFrame<'_> {
             }
             Err(why) => {
                 // When the GPU has permanently failed (no Vulkan driver, or transparent CPU
-                // fallback), paint degradable NeedsGpu features without their GPU-only modifier
-                // instead of leaving the window blank/frozen forever.
-                if CpuFirst::linux_degraded_when_gpu_failed(gpu_failed, why)
+                // fallback), or is held back for who knows how long, paint degradable NeedsGpu
+                // features without their GPU-only modifier instead of leaving the window
+                // blank/frozen.
+                if CpuFirst::linux_degraded_without_gpu(gpu_failed, gpu_hold::ever_held(), why)
                     && let Ok(painted) = painter.paint(&scene.degraded(true), &mut Target::with_stride(&mut *canvas.bytes, width, height, stride))
                 {
                     clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
                     crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                     if !kept { self.owed = true; }
+                    // The frame still wants the GPU: it starts now, or once no hold is alive.
+                    if !gpu_failed {
+                        crate::marks::mark_once(&NEEDS_GPU, "cpu_first.needs_gpu");
+                        self.host.start_gpu_for_needs_gpu();
+                    }
                     return RenderPrep::Ready(Some(painted.rects));
                 }
                 // The frame needs what only the GPU draws (a native surface, a compositor's
