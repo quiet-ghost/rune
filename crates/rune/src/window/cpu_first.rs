@@ -39,7 +39,9 @@
 ///   still starts on idle, but when its adapter is a software one (`wgpu::DeviceType::Cpu`:
 ///   lavapipe, llvmpipe) the window stays on `CpuPainter` instead of handing over to it; a frame
 ///   that later needs a GPU-only feature hands over to it, keeping the previous frame until the
-///   GPU draws. Transparent windows open on the GPU whenever a GPU surface can be made; under
+///   GPU draws. A transparent window whose compositor
+///   [opens opaque](crate::Compositor::opens_opaque) opens on the CPU as an opaque one does;
+///   other transparent windows open on the GPU whenever a GPU surface can be made; under
 ///   [`CpuFirst::Auto`] or [`CpuFirst::Only`] with automatic adapter selection (`WGPU_ADAPTER_NAME`
 ///   unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver is installed), a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888

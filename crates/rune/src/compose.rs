@@ -81,6 +81,15 @@ pub trait Compositor<S: 'static>: 'static {
     fn draws_own(&self) -> bool {
         true
     }
+
+    /// Declares that right now nothing under the window shows through: the view covers it. Asked
+    /// only on Linux, as a transparent window opens. True lets it come on screen with a CPU frame
+    /// ([`CpuFirst`](crate::CpuFirst)), cleared to the view's own opaque colour, as an opaque
+    /// window does, until the GPU takes over. False leaves it to open on the GPU.
+    fn opens_opaque(&self) -> bool {
+        false
+    }
+
     /// Printed after a headless run (e.g. GPU timings).
     fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
         None

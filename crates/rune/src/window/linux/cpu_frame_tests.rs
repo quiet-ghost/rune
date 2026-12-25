@@ -1,4 +1,9 @@
-use super::clear_corners;
+use super::{clear_corners, linux_opens_on_cpu, shows_through};
+use crate::gpu::fallback::Policy;
+use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+use crate::window::CpuFirst;
+use crate::window::host::app::test_app;
+use crate::{Color, Compositor, Cx, El, Env, Frame, Runtime, col, el, text};
 
 const W: u32 = 64;
 const H: u32 = 48;
@@ -76,4 +81,66 @@ fn a_radius_between_pixels_clears_no_pixel_whose_centre_is_past_the_arcs_centre(
     assert_eq!(pixel(&bytes, 0, H - 1), [0; 4]);
     assert_eq!(pixel(&bytes, 8, H - 1), [200; 4]);
     assert_eq!(pixel(&bytes, 0, H - 9), [200; 4]);
+}
+
+#[test]
+fn a_window_that_opens_opaque_opens_on_the_cpu_as_an_opaque_one_does() {
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            for has_gpu in [false, true] {
+                for pool in [None, Some(Other), Some(IntegratedGpu), Some(DiscreteGpu), Some(VirtualGpu), Some(Cpu)] {
+                    let case = format!("{mode:?} {policy:?} {has_gpu} {pool:?}");
+                    let opaque = linux_opens_on_cpu(mode, policy, false, has_gpu, pool);
+                    let opens = |opens_opaque| linux_opens_on_cpu(mode, policy, shows_through(true, opens_opaque), has_gpu, pool);
+                    assert_eq!(opens(true), opaque, "opens opaque: {case}");
+                    assert!(!opens(false), "see-through: {case}");
+                }
+            }
+        }
+    }
+    assert!(!shows_through(false, false) && !shows_through(false, true));
+}
+
+#[test]
+fn no_compositor_and_a_default_one_do_not_open_opaque() {
+    struct Plain;
+    impl Compositor<()> for Plain {
+        fn render(&mut self, _: &mut Frame<'_, ()>) {}
+    }
+    assert!(!Plain.opens_opaque());
+
+    let rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (64.0, 48.0), Env::new(true, 1.0));
+    assert!(!test_app(rt, None, None).compositor_opens_opaque());
+}
+
+/// A view that leaves most of the window uncovered and draws translucent content.
+fn gappy(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .child(el().size(20.0, 12.0).fill(Color { r: 0.9, g: 0.2, b: 0.4, a: 0.5 }))
+        .child(text("gap").color(Color { r: 0.5, g: 0.5, b: 0.5, a: 0.6 }))
+}
+
+#[test]
+fn a_window_that_opens_opaque_has_no_see_through_pixel_in_its_cpu_frame() {
+    let (w, h) = (96u32, 60u32);
+    for dark in [false, true] {
+        for transparent in [false, true] {
+            let mut rt = Runtime::new((), gappy, (w as f32 / 1.5, h as f32 / 1.5), Env::new(dark, 1.5));
+            rt.core_mut().transparent = transparent;
+            crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+            rt.frame(0.0);
+            let mut painter = CpuPainter::new(1);
+            painter.fill_masks(&mut rt.core_mut().text.atlas);
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).srgb_blend(true);
+            let mut px = vec![0x55u8; (w * h * 4) as usize];
+            painter.paint(&scene, &mut Target::new(&mut px, w, h)).expect("paints on the CPU");
+            if transparent {
+                assert_eq!(px[px.len() - 4..], [0; 4], "dark {dark}: the gap stays clear");
+            } else {
+                assert!(px.chunks_exact(4).all(|p| p[3] == 255), "dark {dark}: a see-through pixel");
+            }
+        }
+    }
 }

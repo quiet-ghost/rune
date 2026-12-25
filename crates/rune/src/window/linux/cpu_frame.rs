@@ -114,8 +114,14 @@ pub(super) const fn linux_opens_on_cpu(
     mode.opens_on_cpu(transparent, has_gpu, live_pool_gpu)
 }
 
-/// Whether a window opens on the CPU: an opaque window without its own GPU, following
-/// [`Host::effective_cpu_first`] (`RUNE_CPU_FIRST` overrides `App::cpu_first` /
+/// Whether the desktop can show through a window as it opens: a transparent one, unless its
+/// compositor opens opaque.
+pub(super) const fn shows_through(transparent: bool, opens_opaque: bool) -> bool {
+    transparent && !opens_opaque
+}
+
+/// Whether a window opens on the CPU: one nothing shows through ([`shows_through`]) without its
+/// own GPU, following [`Host::effective_cpu_first`] (`RUNE_CPU_FIRST` overrides `App::cpu_first` /
 /// `WindowSpec::cpu_first`).
 pub(in crate::window) fn opens_on_cpu(host: &Host) -> bool {
     let pool_gpu = host
@@ -127,17 +133,17 @@ pub(in crate::window) fn opens_on_cpu(host: &Host) -> bool {
     linux_opens_on_cpu(
         host.effective_cpu_first(),
         crate::gpu::pick::env_policy(),
-        host.options.transparent,
+        shows_through(host.options.transparent, host.app.compositor_opens_opaque()),
         host.gpu.is_some(),
         pool_gpu,
     )
 }
 
 impl Host {
-    /// The rest of `try_create` for an opaque window that opens on the CPU: no GPU, no surface. A
-    /// Wayland window comes on screen with its first frame (it has no buffer, and so isn't
-    /// shown, before). `Err` gives the window back when the display takes no CPU frames, for
-    /// `try_create` to open it on the GPU.
+    /// The rest of `try_create` for a window that opens on the CPU as an opaque one does
+    /// ([`opens_on_cpu`]): no GPU, no surface. A Wayland window comes on screen with its first
+    /// frame (it has no buffer, and so isn't shown, before). `Err` gives the window back when the
+    /// display takes no CPU frames, for `try_create` to open it on the GPU.
     pub(in crate::window) fn open_on_cpu(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
         self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Waiting { tries: 0, retry_at: None })
     }
@@ -178,7 +184,10 @@ impl Host {
             if !has_alpha {
                 eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
             }
-            self.app.rt_mut().transparent = has_alpha;
+            // One that opens opaque is cleared to the view's own colour, so its frame has no
+            // see-through pixel even where the view leaves a gap.
+            let through = shows_through(self.options.transparent, self.app.compositor_opens_opaque());
+            self.app.rt_mut().transparent = has_alpha && through;
         }
         let scale = window.scale_factor() as f32;
         {
