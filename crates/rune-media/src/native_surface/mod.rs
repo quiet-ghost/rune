@@ -3,6 +3,8 @@
 //! (`linux`).
 //! CPU byte frames provide a portable source and a reference for headless verification.
 
+#[cfg(target_os = "windows")]
+mod app_layer;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
@@ -23,6 +25,12 @@ mod pipeline;
 mod transfer_tests;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub use app_layer::AppLayer;
+#[cfg(target_os = "windows")]
+pub use app_layer::LayerStatus;
+#[cfg(target_os = "windows")]
+pub use app_layer::LayerSurface;
 pub use pipeline::ImportedSurface;
 pub use pipeline::SurfaceImporter;
 pub use pipeline::SurfaceRenderer;
@@ -166,6 +174,9 @@ struct State {
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
     video: Option<Arc<crate::video::Shared>>,
+    /// The app's own layer under the window, used where there's no player.
+    #[cfg(target_os = "windows")]
+    app_layer: Option<Arc<dyn AppLayer>>,
 }
 
 impl Default for State {
@@ -181,6 +192,8 @@ impl Default for State {
             error: None,
             mirrored: false,
             video: None,
+            #[cfg(target_os = "windows")]
+            app_layer: None,
         }
     }
 }

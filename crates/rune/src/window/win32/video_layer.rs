@@ -12,11 +12,14 @@
 //! The UI's swap chain composites premultiplied only while a layer shows: DWM then blends every
 //! region the UI presents, which costs nothing while it's still but 12-15% of an integrated GPU
 //! while it animates (`proof\video-win\layer`).
+//!
+//! An app's `NativeSurface` with an `AppLayer` goes the same way, the app standing in for the
+//! decoder.
 
-use crate::native_surface::{SurfaceDraw, place};
+use crate::native_surface::{AppLayer, NativeSurface, SurfaceDraw, place};
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::time::Instant;
-use crate::video::LayerSurface;
+use crate::video::{LayerStatus, LayerSurface};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
@@ -95,9 +98,65 @@ struct Place {
     opacity: f32,
 }
 
+/// Whose pictures a layer shows.
+enum Source {
+    /// A clip, whose decoder presents on the layer.
+    Clip(Arc<crate::video::Shared>),
+    /// An app's surface, kept to hand its pictures back when no frame draws it.
+    App(Arc<dyn AppLayer>, NativeSurface),
+}
+
+impl Source {
+    fn of(surface: &NativeSurface) -> Option<Self> {
+        match surface.video() {
+            Some(video) => Some(Self::Clip(video)),
+            None => surface.app_layer().map(|app| Self::App(app, surface.clone())),
+        }
+    }
+
+    /// Whether this is still who shows the surface's pictures: an app can swap its layer.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Clip(a), Self::Clip(b)) => Arc::ptr_eq(a, b),
+            (Self::App(a, _), Self::App(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn ask(&self, size: Option<(u32, u32)>) -> LayerStatus {
+        match self {
+            Self::Clip(video) => crate::video::layer(video, size),
+            Self::App(app, _) => app.ask(size),
+        }
+    }
+
+    fn showing(&self, size: (u32, u32)) -> bool {
+        match self {
+            Self::Clip(video) => crate::video::layer_showing(video, size),
+            Self::App(app, _) => app.showing(size),
+        }
+    }
+
+    /// Puts the current picture on `surface`, not the one it held when the layer took over.
+    fn take_back(&self, surface: &NativeSurface) {
+        match self {
+            Self::Clip(video) => crate::video::unlayer(video, surface),
+            Self::App(app, _) => app.take_back(surface),
+        }
+    }
+
+    /// The window can't show the layer: an app hears why, a clip's reason goes to the log.
+    fn refused(&self, why: &str) {
+        match self {
+            Self::Clip(_) => eprintln!("rune: a clip's layer couldn't show, the window draws it: {why}"),
+            Self::App(app, _) => app.refused(why),
+        }
+    }
+}
+
 struct Entry {
     key: usize,
-    video: Arc<crate::video::Shared>,
+    video: Source,
     phase: Phase,
     last: Option<Place>,
     /// The last frame drew it inside an isolated layer, where a punch can't reach the window.
@@ -135,12 +194,17 @@ pub(in crate::window) struct VideoLayers {
 impl VideoLayers {
     /// Before a frame's surfaces are prepared: steps each drawn clip and carries out its effect.
     pub(in crate::window) fn frame(&mut self, draws: &[SurfaceDraw], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
-        let mut out = Frame::default();
         let window_ready = handover.is_some() && premultiplied && punch_ready && enabled();
+        self.frame_when(window_ready, draws, handover, premultiplied, punch_ready)
+    }
+
+    /// [`Self::frame`] with the window's readiness given, so tests run it without a window.
+    fn frame_when(&mut self, window_ready: bool, draws: &[SurfaceDraw], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
+        let mut out = Frame::default();
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
         for d in draws {
-            let (Some(video), Some(frame)) = (d.surface.video(), d.surface.latest()) else { continue };
+            let (Some(source), Some(frame)) = (Source::of(&d.surface), d.surface.latest()) else { continue };
             let key = d.surface.key();
             if kept.contains(&key) {
                 // Drawn twice in one frame: a layer can be in one place only.
@@ -151,9 +215,19 @@ impl VideoLayers {
             let image = place::image_rect(d.rect, upright, d.fit, d.surface.place());
             let here = Place { image, node: d.rect, radii: d.radii, clip: d.clip, fade: d.fade, opacity: d.opacity };
             let entry = match self.entries.iter().position(|e| e.key == key) {
-                Some(i) => &mut self.entries[i],
+                Some(i) => {
+                    let entry = &mut self.entries[i];
+                    if !entry.video.same(&source) {
+                        release(handover, entry);
+                        if let Some(h) = handover {
+                            h.commit().ok();
+                        }
+                        *entry = Entry { key, video: source, phase: Phase::Drawn, last: None, isolated: false, visual: None, logged: None };
+                    }
+                    entry
+                }
                 None => {
-                    self.entries.push(Entry { key, video, phase: Phase::Drawn, last: None, isolated: false, visual: None, logged: None });
+                    self.entries.push(Entry { key, video: source, phase: Phase::Drawn, last: None, isolated: false, visual: None, logged: None });
                     self.entries.last_mut().unwrap()
                 }
             };
@@ -165,7 +239,7 @@ impl VideoLayers {
                 Phase::Placing { size } | Phase::Layered { size, .. } => Some(size),
                 Phase::Drawn => None,
             };
-            let status = crate::video::layer(&entry.video, ask);
+            let status = entry.video.ask(ask);
             let layerable = status.running && !status.refused && !entry.isolated && d.opacity > 0.0;
             wanted |= layerable && still && enabled();
             let seen = Seen { still, ready: layerable && window_ready, showing: status.showing, size, at };
@@ -184,21 +258,31 @@ impl VideoLayers {
             match effect {
                 Effect::Ask(next) => {
                     if next != ask {
-                        crate::video::layer(&entry.video, next);
+                        entry.video.ask(next);
                     }
                     // Back from the layer: this frame draws the picture for now, not the one
-                    // the surface held when the layer took over.
-                    if matches!(before, Phase::Layered { .. }) {
-                        crate::video::unlayer(&entry.video, &d.surface);
+                    // the surface held when the layer took over. An app may stop pushing as soon
+                    // as it's asked for a layer, so it hands back before one ever showed too.
+                    let left = match before {
+                        Phase::Layered { .. } => true,
+                        Phase::Placing { .. } => next.is_none() && matches!(entry.video, Source::App(..)),
+                        Phase::Drawn => false,
+                    };
+                    if left {
+                        entry.video.take_back(&d.surface);
                     }
                     out.again |= next.is_some();
                 }
                 Effect::Show { at } => match show(handover, entry, status.surface, at) {
                     Ok(()) => out.punched.push(key),
                     Err(e) => {
-                        eprintln!("rune: a clip's layer couldn't show, the window draws it: {e}");
                         entry.phase = Phase::Drawn;
-                        crate::video::layer(&entry.video, None);
+                        entry.video.ask(None);
+                        // A clip's decoder still pulls its pictures; an app may have stopped pushing.
+                        if matches!(entry.video, Source::App(..)) {
+                            entry.video.take_back(&d.surface);
+                        }
+                        entry.video.refused(&e);
                     }
                 },
                 Effect::Punch => out.punched.push(key),
@@ -258,6 +342,12 @@ impl VideoLayers {
         if premultiplied {
             self.hold = false;
             self.alpha_refused = true;
+            for e in &self.entries {
+                // A clip is left alone: its window draws it, as before it asked.
+                if matches!(e.video, Source::App(..)) {
+                    e.video.refused("the window's swap chain can't composite premultiplied alpha");
+                }
+            }
         } else {
             self.unused_since = None;
         }
@@ -267,10 +357,10 @@ impl VideoLayers {
     /// match what was last presented: a clip is still moving onto its layer, a swap-chain alpha
     /// switch is queued, or a layered clip stopped running or showing and needs `unlayer`.
     pub(in crate::window) fn needs_frame(&self) -> bool {
-        self.needs_frame_with(crate::video::layer_showing)
+        self.needs_frame_with(Source::showing)
     }
 
-    fn needs_frame_with(&self, showing: impl Fn(&Arc<crate::video::Shared>, (u32, u32)) -> bool) -> bool {
+    fn needs_frame_with(&self, showing: impl Fn(&Source, (u32, u32)) -> bool) -> bool {
         self.pending_alpha.is_some()
             || self.entries.iter().any(|e| match e.phase {
                 Phase::Drawn => false,
@@ -299,6 +389,18 @@ impl VideoLayers {
         let since = *self.unused_since.get_or_insert(now);
         if premultiplied && now.saturating_duration_since(since) >= OPAQUE_AFTER {
             self.pending_alpha = Some(false);
+        }
+    }
+}
+
+/// A window that goes without `release` (closed, giving up its GPU) still tells an app, which
+/// would otherwise go on presenting on a layer nothing shows. A clip's decoder parks by itself.
+impl Drop for VideoLayers {
+    fn drop(&mut self) {
+        for e in self.entries.drain(..) {
+            if matches!(e.video, Source::App(..)) {
+                release(None, &e);
+            }
         }
     }
 }
@@ -347,7 +449,15 @@ fn logging() -> bool {
 }
 
 fn release(handover: Option<&Handover>, e: &Entry) {
-    crate::video::layer(&e.video, None);
+    e.video.ask(None);
+    // No frame may draw it for a while, and nothing else would put the current picture on an
+    // app's surface. A cleared one stays blank.
+    if let Source::App(_, surface) = &e.video
+        && e.phase != Phase::Drawn
+        && surface.latest().is_some()
+    {
+        e.video.take_back(surface);
+    }
     if let (Some(h), Some((v, _))) = (handover, &e.visual) {
         h.remove(v);
     }
