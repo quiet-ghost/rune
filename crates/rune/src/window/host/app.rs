@@ -228,23 +228,33 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
     on_close: Option<fn(&mut S, &mut Tx)>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
 ) -> Box<dyn WindowApp> {
-    Box::new(TypedWindowApp {
+    Box::new(TypedWindowApp { on_close_request, on_quit_request, on_close, on_quit, ..bare_test_app(rt) })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::window) fn test_app_with_compositor<S: 'static>(rt: Runtime<S>, comp: impl Compositor<S>) -> Box<dyn WindowApp> {
+    Box::new(TypedWindowApp { comp: Some(Box::new(comp)), ..bare_test_app(rt) })
+}
+
+#[cfg(test)]
+fn bare_test_app<S: 'static>(rt: Runtime<S>) -> TypedWindowApp<S> {
+    TypedWindowApp {
         rt,
         shared: Arc::new(Shared::default()),
         comp: None,
         on_frame_drawn: None,
-        on_close_request,
-        on_quit_request,
-        on_close,
+        on_close_request: None,
+        on_quit_request: None,
+        on_close: None,
         on_rest: None,
-        on_quit,
+        on_quit: None,
         on_reopen: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
         keep_layout: None,
         kept_layout: None,
-    })
+    }
 }
 
 /// The only per-state-type structure owned by a native window host.

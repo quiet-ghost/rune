@@ -2,7 +2,7 @@ use super::{clear_corners, linux_opens_on_cpu, shows_through};
 use crate::gpu::fallback::Policy;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::window::CpuFirst;
-use crate::window::host::app::test_app;
+use crate::window::host::app::{test_app, test_app_with_compositor};
 use crate::{Color, Compositor, Cx, El, Env, Frame, Runtime, col, el, text};
 
 const W: u32 = 64;
@@ -104,15 +104,21 @@ fn a_window_that_opens_opaque_opens_on_the_cpu_as_an_opaque_one_does() {
 }
 
 #[test]
-fn no_compositor_and_a_default_one_do_not_open_opaque() {
+fn only_a_compositor_that_declares_it_opens_opaque() {
     struct Plain;
     impl Compositor<()> for Plain {
         fn render(&mut self, _: &mut Frame<'_, ()>) {}
     }
-    assert!(!Plain.opens_opaque());
+    struct Covered;
+    impl Compositor<()> for Covered {
+        fn render(&mut self, _: &mut Frame<'_, ()>) {}
+        fn opens_opaque(&self) -> bool { true }
+    }
 
-    let rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (64.0, 48.0), Env::new(true, 1.0));
-    assert!(!test_app(rt, None, None).compositor_opens_opaque());
+    let rt = || Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (64.0, 48.0), Env::new(true, 1.0));
+    assert!(!test_app(rt(), None, None).compositor_opens_opaque(), "no compositor");
+    assert!(!test_app_with_compositor(rt(), Plain).compositor_opens_opaque(), "the default");
+    assert!(test_app_with_compositor(rt(), Covered).compositor_opens_opaque(), "declared");
 }
 
 /// A view that leaves most of the window uncovered and draws translucent content.
@@ -126,9 +132,9 @@ fn gappy(_: &(), _: &mut Cx<()>) -> El {
 fn a_window_that_opens_opaque_has_no_see_through_pixel_in_its_cpu_frame() {
     let (w, h) = (96u32, 60u32);
     for dark in [false, true] {
-        for transparent in [false, true] {
+        for opens_opaque in [false, true] {
             let mut rt = Runtime::new((), gappy, (w as f32 / 1.5, h as f32 / 1.5), Env::new(dark, 1.5));
-            rt.core_mut().transparent = transparent;
+            rt.core_mut().transparent = shows_through(true, opens_opaque);
             crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
             rt.frame(0.0);
             let mut painter = CpuPainter::new(1);
@@ -136,10 +142,10 @@ fn a_window_that_opens_opaque_has_no_see_through_pixel_in_its_cpu_frame() {
             let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color()).srgb_blend(true);
             let mut px = vec![0x55u8; (w * h * 4) as usize];
             painter.paint(&scene, &mut Target::new(&mut px, w, h)).expect("paints on the CPU");
-            if transparent {
-                assert_eq!(px[px.len() - 4..], [0; 4], "dark {dark}: the gap stays clear");
-            } else {
+            if opens_opaque {
                 assert!(px.chunks_exact(4).all(|p| p[3] == 255), "dark {dark}: a see-through pixel");
+            } else {
+                assert_eq!(px[px.len() - 4..], [0; 4], "dark {dark}: the gap stays clear");
             }
         }
     }
