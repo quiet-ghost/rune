@@ -34,6 +34,10 @@ impl Holds {
 ///
 /// In an app that has ever taken one, a CPU frame that needs a GPU-only part is painted without
 /// that part instead of keeping the window's last frame, for as long as the CPU draws the window.
+/// Not so for a part [`NeedsGpu::is_degradable`] excludes (Slug's coverage, an outline glyph the
+/// CPU can't fill, an unknown kind): that frame keeps the last one, so the window isn't live.
+///
+/// [`NeedsGpu::is_degradable`]: crate::render::cpu_boot::NeedsGpu::is_degradable
 #[derive(Debug)]
 #[must_use = "the hold ends when this is dropped"]
 pub struct GpuHold(&'static Holds);
